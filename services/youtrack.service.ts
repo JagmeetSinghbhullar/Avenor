@@ -7,27 +7,56 @@ import type {
 } from "@/types/youtrack";
 
 /**
- * A ticket counts as verified on a given environment when its State
- * field has EVER made this specific transition at some point in its
- * history — not based on where it currently sits. E.g. a ticket that
- * moved "Dev" -> "Ready for Stage" is DEV-verified from that moment on,
- * even after it later moves through Stage/Prod/Verified — those are
- * separate, independently-tracked transitions, which is why a ticket can
- * end up verified on more than one environment at once (see
- * VerifiedTicket in types/youtrack.ts).
+ * A ticket counts as verified on a given environment for a given person
+ * when its State field made ANY ONE of that environment's listed
+ * transitions TODAY, performed BY THAT PERSON — not based on where it
+ * currently sits, not based on the transition ever having happened at
+ * any point in its lifetime, and not based on who the ticket is assigned
+ * to. A real project can have one person doing the QA verification step
+ * on a ticket assigned to someone else entirely — the Activities API's
+ * per-transition `author` is the actual source of truth for "who
+ * verified this", confirmed against real data (see
+ * fetchTodaysVerificationActivities). Today/author are enforced
+ * server-side via the Activities API's own `author`/`start`/`end`
+ * filters (see getVerifiedTickets) rather than fetched-then-filtered
+ * client-side, which is what makes this cheap regardless of project
+ * size. A ticket can still end up verified on more than one environment
+ * at once (see VerifiedTicket in types/youtrack.ts) — that only requires
+ * each of those transitions to have happened today, by the same person,
+ * not necessarily the same moment.
+ *
+ * Each environment has more than one qualifying transition because the
+ * real QA workflow performs the check at either end of an environment's
+ * stage: e.g. STAGE work can be verified either when a ticket first
+ * lands in Stage ("Ready for Stage" -> "Stage") or when it's approved to
+ * move on ("Stage" -> "Ready for Prod") — either one, by this person,
+ * today, counts as one STAGE verification for that ticket.
  *
  * These exact strings were confirmed against a real project's actual
  * issue activity history (GET /api/issues/{id}/activities?categories=
  * CustomFieldCategory), not guessed — "Dev" (not "In DEV") and "Ready
  * For Prod" (capital F/P, not "Ready for Prod") both came from real
- * transition data. Compared case-insensitively (see computeVerifiedTickets)
+ * transition data. Compared case-insensitively (see getVerifiedTickets)
  * so a future minor casing tweak in YouTrack's workflow config doesn't
  * silently zero this out again the way the original casing mismatch did.
  */
-const VERIFICATION_TRANSITIONS: Record<VerifiedEnvironment, { from: string; to: string }> = {
-  DEV: { from: "Dev", to: "Ready for Stage" },
-  STAGE: { from: "Stage", to: "Ready For Prod" },
-  PROD: { from: "Prod", to: "Verified" },
+const VERIFICATION_TRANSITIONS: Record<VerifiedEnvironment, ReadonlyArray<{ from: string; to: string }>> = {
+  DEV: [{ from: "Dev", to: "Ready for Stage" }],
+  STAGE: [
+    { from: "Ready for Stage", to: "Stage" },
+    { from: "Stage", to: "Ready For Prod" },
+    // A ticket can also move directly from "Ready for Stage" straight to
+    // "Ready For Prod", skipping "Stage" as an intermediate state —
+    // confirmed as a real, frequent pattern against live activity data,
+    // not a guess. It represents the same STAGE-verification decision as
+    // the two rules above, just without the intermediate state ever
+    // being recorded.
+    { from: "Ready for Stage", to: "Ready For Prod" },
+  ],
+  PROD: [
+    { from: "Ready For Prod", to: "Prod" },
+    { from: "Prod", to: "Verified" },
+  ],
 };
 
 const VERIFICATION_ENVIRONMENTS = Object.keys(VERIFICATION_TRANSITIONS) as VerifiedEnvironment[];
@@ -111,42 +140,80 @@ type YouTrackApiIssue = z.infer<typeof youTrackApiIssueSchema>;
 const ISSUE_FIELDS = "idReadable,summary,created,customFields(name,value(name,login,fullName))";
 const MAX_RESULTS = 200;
 
-// --- Issue activity history (for transition-based verification) -----------
+// --- Bulk activity feed (for transition-based verification) ---------------
 
 /**
- * YouTrack's REST API models a custom field's added/removed value as an
- * array for every field, including single-value enum fields like State —
- * but this is accepted defensively as either an array or a bare object,
- * since that specific detail isn't confirmed for every YouTrack version
- * and getting it wrong would otherwise silently zero out every result
- * rather than fail loudly.
+ * `added`/`removed` are deliberately unvalidated (z.unknown()) — a
+ * custom field's activity value shape depends entirely on the field's
+ * type. For an enum/state field it's an array of objects with `name`,
+ * but confirmed against real data, a DateIssueCustomField ("Due Date")
+ * activity has `added`/`removed` as a raw number instead. z.array()
+ * fails an entire response if even one element fails, so a strict object
+ * schema here means one Due Date change anywhere in the returned page
+ * would silently drop every activity in it, State changes included —
+ * this happened for real (ARD-2103) and is exactly the kind of silent,
+ * hard-to-diagnose failure this app cannot afford in a field it doesn't
+ * even care about. firstActivityValueName below reads a `name` out of
+ * whatever shape actually comes back, the same pattern as
+ * stringFieldValue for issue custom fields.
  */
-const activityValueSchema = z.object({ name: z.string().optional() }).nullable();
-const activityValueOrArraySchema = z
-  .union([activityValueSchema, z.array(activityValueSchema)])
-  .nullable()
-  .optional();
-
 const activityItemSchema = z.object({
   field: z.object({ name: z.string().optional() }).nullable().optional(),
-  added: activityValueOrArraySchema,
-  removed: activityValueOrArraySchema,
+  added: z.unknown(),
+  removed: z.unknown(),
+  // Unix milliseconds — confirmed against real activity data (e.g.
+  // 1786947207730).
+  timestamp: z.number().optional(),
+  // Who actually performed this specific transition — confirmed present
+  // and reliable against real data: e.g. a ticket assigned to one
+  // developer can be moved through "Ready For Prod" -> "Prod" ->
+  // "Verified" by a DIFFERENT person (the QA tester who actually did the
+  // verifying). This is why verification is scoped by activity author,
+  // not by the ticket's Assignee field.
+  author: z.object({ login: z.string().optional() }).nullable().optional(),
+  // Which issue this activity belongs to — required when querying the
+  // bulk /api/activities feed (unlike the per-issue endpoint, a single
+  // response here spans many issues). Confirmed shape against real data:
+  // target: {idReadable: "ARD-2714", id: "3-6643", $type: "Issue"}.
+  target: z.object({ idReadable: z.string().optional() }).nullable().optional(),
 });
 
 const activityItemListSchema = z.array(activityItemSchema);
 
-type ActivityItem = z.infer<typeof activityItemSchema>;
-
-/** Normalizes the added/removed union above down to a single name, whichever shape the API actually returned. */
-function firstActivityValueName(value: ActivityItem["added"]): string {
+/** Reads a `name` out of an added/removed value of unknown shape — array-of-objects, bare object, or a primitive (e.g. a Due Date's raw number) that simply has no name. */
+function firstActivityValueName(value: unknown): string {
   if (Array.isArray(value)) {
-    return value[0]?.name ?? "";
+    return stringFieldValue(value[0], "name") ?? "";
   }
-  return value?.name ?? "";
+  return stringFieldValue(value, "name") ?? "";
 }
 
-const ACTIVITY_FIELDS = "field(name),added(name),removed(name)";
-const ACTIVITY_BATCH_SIZE = 10;
+/**
+ * Same-UTC-calendar-day comparison. `fetchTodaysVerificationActivities`
+ * already restricts the query to today server-side via `start`/`end`, so
+ * this is a second, redundant, client-side check on top of that rather
+ * than the primary filter — belt-and-suspenders in case any activity
+ * were to leak past the server-side range for any reason.
+ */
+function isToday(timestampMs: number): boolean {
+  const today = new Date().toISOString().slice(0, 10);
+  const activityDay = new Date(timestampMs).toISOString().slice(0, 10);
+  return activityDay === today;
+}
+
+/** Whether a single transition is one of the ones VERIFICATION_TRANSITIONS lists for `env`. */
+function matchesVerificationTransition(
+  t: { from: string; to: string },
+  env: VerifiedEnvironment
+): boolean {
+  return VERIFICATION_TRANSITIONS[env].some(
+    (rule) =>
+      t.from.toLowerCase() === rule.from.toLowerCase() && t.to.toLowerCase() === rule.to.toLowerCase()
+  );
+}
+
+const ACTIVITIES_FIELDS = "field(name),added(name),removed(name),timestamp,target(idReadable)";
+const ACTIVITIES_PAGE_SIZE = 200;
 
 /** Safely reads a string property out of a custom field's `value`, whatever shape it turns out to actually be. */
 function stringFieldValue(value: unknown, key: string): string | undefined {
@@ -239,60 +306,113 @@ export class YouTrackService {
   }
 
   /**
-   * ALL tickets in the configured project — deliberately not scoped to
-   * any assignee. Verification counts are meant to reflect the whole
-   * project's QA status regardless of who's assigned each ticket, unlike
-   * getAssignedTickets/getCreatedToday, which stay per-user by design.
-   * Paginated (not a single fetchIssues call) because MAX_RESULTS (200)
-   * is too small to safely assume covers an entire project — silently
-   * truncating here would silently undercount every environment.
+   * Every ticket with at least one of the DEV/STAGE/PROD verification
+   * transitions (see VERIFICATION_TRANSITIONS) performed TODAY by `login`
+   * specifically. Source of truth is the bulk /api/activities feed,
+   * filtered SERVER-SIDE by author/time-range/project (see
+   * fetchTodaysVerificationActivities) — this deliberately does not
+   * iterate every ticket in the project; the number of requests this
+   * makes depends on how many qualifying activities exist today, not on
+   * how large the project is. Without a login there's no identity to
+   * scope "my verification actions" to, so this returns nothing rather
+   * than falling back to counting everyone's.
    */
-  private async getAllProjectTickets(): Promise<YouTrackTicket[]> {
-    const all: YouTrackTicket[] = [];
-    let skip = 0;
-    for (;;) {
-      const page = await this.fetchIssues(this.projectScope(), MAX_RESULTS, skip);
-      all.push(...page);
-      if (page.length < MAX_RESULTS) {
-        break;
-      }
-      skip += MAX_RESULTS;
+  async getVerifiedTickets(login?: string): Promise<VerifiedTicket[]> {
+    if (!login) {
+      return [];
     }
-    return all;
+
+    const activities = await this.fetchTodaysVerificationActivities(login);
+
+    const byTicket = new Map<string, Array<{ from: string; to: string; timestamp: number }>>();
+    for (const activity of activities) {
+      const list = byTicket.get(activity.ticketId) ?? [];
+      list.push(activity);
+      byTicket.set(activity.ticketId, list);
+    }
+
+    // Explicit per-ticket, per-environment guard: a ticket is only kept
+    // if it has at least one transition that is BOTH today AND one of
+    // VERIFICATION_TRANSITIONS' listed pairs for that environment — an
+    // empty matchedToday means this ticket contributes nothing to this
+    // environment, full stop.
+    const verifiedByTicket = new Map<string, VerifiedEnvironment[]>();
+    for (const [ticketId, ticketActivities] of byTicket) {
+      const verifiedEnvironments: VerifiedEnvironment[] = [];
+
+      for (const env of VERIFICATION_ENVIRONMENTS) {
+        const matchedToday = ticketActivities.filter(
+          (t) => isToday(t.timestamp) && matchesVerificationTransition(t, env)
+        );
+
+        if (matchedToday.length === 0) {
+          continue;
+        }
+
+        verifiedEnvironments.push(env);
+      }
+
+      if (verifiedEnvironments.length > 0) {
+        verifiedByTicket.set(ticketId, verifiedEnvironments);
+      }
+    }
+
+    if (verifiedByTicket.size === 0) {
+      console.log(`[YouTrack Verify] No qualifying verification activity by "${login}" today.`);
+      return [];
+    }
+
+    // A second, small, targeted lookup for just the matched tickets'
+    // display details (summary/status/assignee) — the activity feed
+    // itself doesn't carry these. Fetched individually by id (not a
+    // search query joining ids together — that isn't valid YouTrack
+    // search syntax and silently matched nothing) in parallel, bounded
+    // by how many tickets someone verified today, not by project size.
+    const ticketIds = [...verifiedByTicket.keys()];
+    const fetchedTickets = await Promise.all(ticketIds.map((id) => this.fetchIssueById(id)));
+    const ticketById = new Map(
+      fetchedTickets
+        .filter((t): t is YouTrackTicket => t !== null)
+        .map((t) => [t.id, t])
+    );
+
+    const verified: VerifiedTicket[] = ticketIds.map((ticketId) => {
+      const ticket = ticketById.get(ticketId);
+      return {
+        id: ticketId,
+        summary: ticket?.summary ?? "",
+        status: ticket?.status ?? "Unknown",
+        assignee: ticket?.assignee ?? null,
+        createdAt: ticket?.createdAt ?? new Date().toISOString(),
+        verifiedEnvironments: verifiedByTicket.get(ticketId)!,
+      };
+    });
+
+    const finalCounts = {
+      DEV: verified.filter((t) => t.verifiedEnvironments.includes("DEV")).length,
+      STAGE: verified.filter((t) => t.verifiedEnvironments.includes("STAGE")).length,
+      PROD: verified.filter((t) => t.verifiedEnvironments.includes("PROD")).length,
+    };
+    console.log(
+      `[YouTrack Verify] "${login}" verified ${verified.length} ticket(s) today — DEV: ${finalCounts.DEV}, STAGE: ${finalCounts.STAGE}, PROD: ${finalCounts.PROD}`
+    );
+
+    return verified;
   }
 
   /**
-   * Every ticket in the configured project that has made at least one of
-   * the DEV/STAGE/PROD verification transitions (see
-   * VERIFICATION_TRANSITIONS) at any point in its history — across the
-   * whole project, not just tickets assigned to the signed-in user (see
-   * getAllProjectTickets). Requires one activity-history request per
-   * ticket in the project (fetched in small batches — see
-   * computeVerifiedTickets), so this can be slow/expensive for a large
-   * project — see the note on sync().
-   */
-  async getVerifiedTickets(): Promise<VerifiedTicket[]> {
-    const tickets = await this.getAllProjectTickets();
-    return this.computeVerifiedTickets(tickets);
-  }
-
-  /**
-   * Assigned-tickets and created-today stay scoped to `login` and run
-   * independently (Promise.allSettled) so one failing doesn't blank out
-   * the other. Verified tickets are project-wide (see
-   * getAllProjectTickets) and run as a third, separate step — NOT scoped
-   * to `login` at all, and not derived from the assigned-tickets list
-   * the way it used to be, since "verified" is no longer a per-user
-   * concept. This can mean one activity-history request per ticket in
-   * the entire project on every sync, which may be slow for a large
-   * project — consider this a known cost of "every ticket, not just
-   * mine" rather than an oversight.
+   * Assigned-tickets and created-today stay scoped to `login` via the
+   * query itself (Assignee:/reporter:); verified tickets scope by
+   * activity author instead (see getVerifiedTickets) — a QA tester
+   * verifying a ticket assigned to a developer is exactly the case this
+   * needs to count. All three run independently (Promise.allSettled) so
+   * one failing doesn't blank out the others.
    */
   async sync(login?: string): Promise<YouTrackSyncResult> {
     const [assignedResult, createdResult, verifiedResult] = await Promise.allSettled([
       this.getAssignedTickets(login),
       this.getCreatedToday(login),
-      this.getVerifiedTickets(),
+      this.getVerifiedTickets(login),
     ]);
 
     const partialErrors: string[] = [];
@@ -310,87 +430,124 @@ export class YouTrackService {
   }
 
   /**
-   * Classifies each of `tickets` by fetching its State-field change
-   * history and checking it against every entry in VERIFICATION_TRANSITIONS
-   * independently, so a ticket can come back verified on more than one
-   * environment. Processed in small batches (not one unbounded
-   * Promise.all) to avoid bursting YouTrack's rate limit — `tickets` is
-   * now the whole project, so this can mean hundreds of individual
-   * activity-history requests on a large project. A single ticket's
-   * activity fetch failing is logged and treated as "no transitions
-   * found" for that ticket only — it never fails the whole computation
-   * (see fetchStateTransitions).
+   * The day's State-field activity performed by `login`, across the
+   * whole configured project, fetched directly from YouTrack's bulk
+   * /api/activities feed — NOT by iterating issues. `author`, `start`/
+   * `end`, and `issueQuery` are all applied server-side (confirmed
+   * against real data: passing author=<login> only returns that user's
+   * activity, and target.idReadable correctly identifies the issue each
+   * activity belongs to), so the number of requests this makes scales
+   * with today's activity volume, not with how many tickets exist in the
+   * project. `start` is today's UTC midnight; `end` is now — both as
+   * Unix milliseconds, per the Activities API's documented format.
+   * Paginated via $top/$skip since a single page caps at
+   * ACTIVITIES_PAGE_SIZE. A schema or network failure here throws (unlike
+   * the old per-issue approach, there's no "other tickets" to preserve —
+   * this one call IS the whole computation) and is caught by sync()'s
+   * Promise.allSettled.
    */
-  private async computeVerifiedTickets(
-    tickets: readonly YouTrackTicket[]
-  ): Promise<VerifiedTicket[]> {
-    console.log(
-      `[YouTrack Verify] Checking ${tickets.length} project ticket(s) for verification transitions: ${tickets.map((t) => t.id).join(", ") || "(none)"}`
-    );
+  private async fetchTodaysVerificationActivities(
+    login: string
+  ): Promise<Array<{ ticketId: string; from: string; to: string; timestamp: number }>> {
+    const todayStart = new Date();
+    todayStart.setUTCHours(0, 0, 0, 0);
 
-    const verified: VerifiedTicket[] = [];
+    const all: Array<{ ticketId: string; from: string; to: string; timestamp: number }> = [];
+    let skip = 0;
 
-    for (let i = 0; i < tickets.length; i += ACTIVITY_BATCH_SIZE) {
-      const batch = tickets.slice(i, i + ACTIVITY_BATCH_SIZE);
-      const batchResults = await Promise.all(
-        batch.map(async (ticket) => {
-          const transitions = await this.fetchStateTransitions(ticket.id);
-          console.log(
-            `[YouTrack Verify] ${ticket.id}: detected transitions -> ` +
-              (transitions.length > 0
-                ? transitions.map((t) => `"${t.from}" -> "${t.to}"`).join(", ")
-                : "(none)")
-          );
-
-          const verifiedEnvironments = VERIFICATION_ENVIRONMENTS.filter((env) => {
-            const { from, to } = VERIFICATION_TRANSITIONS[env];
-            return transitions.some(
-              (t) =>
-                t.from.toLowerCase() === from.toLowerCase() &&
-                t.to.toLowerCase() === to.toLowerCase()
-            );
-          });
-          console.log(
-            `[YouTrack Verify] ${ticket.id}: verified buckets -> [${verifiedEnvironments.join(", ") || "none"}]`
-          );
-
-          return verifiedEnvironments.length > 0 ? { ...ticket, verifiedEnvironments } : null;
-        })
-      );
-      for (const result of batchResults) {
-        if (result) {
-          verified.push(result);
-        }
+    for (;;) {
+      const url = new URL(`${this.config.baseUrl}/api/activities`);
+      url.searchParams.set("categories", "CustomFieldCategory");
+      url.searchParams.set("author", login);
+      url.searchParams.set("issueQuery", this.projectScope());
+      url.searchParams.set("start", String(todayStart.getTime()));
+      url.searchParams.set("end", String(Date.now()));
+      url.searchParams.set("fields", ACTIVITIES_FIELDS);
+      url.searchParams.set("$top", String(ACTIVITIES_PAGE_SIZE));
+      if (skip) {
+        url.searchParams.set("$skip", String(skip));
       }
+
+      const requestUrl = url.toString();
+
+      let response: Response;
+      try {
+        response = await fetch(requestUrl, {
+          headers: {
+            Authorization: `Bearer ${this.config.apiToken}`,
+            Accept: "application/json",
+          },
+          cache: "no-store",
+        });
+      } catch (cause) {
+        console.error("YouTrackService: network error fetching today's verification activity", {
+          url: requestUrl,
+          cause,
+        });
+        throw new YouTrackServiceError(
+          "Could not reach YouTrack to fetch today's verification activity.",
+          { cause }
+        );
+      }
+
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => "<failed to read response body>");
+        console.error("YouTrackService: failed to fetch verification activity", {
+          url: requestUrl,
+          status: response.status,
+          body: bodyText,
+        });
+        throw this.classifyErrorResponse(response.status, bodyText);
+      }
+
+      const json: unknown = await response.json();
+      const parsed = activityItemListSchema.safeParse(json);
+      if (!parsed.success) {
+        console.error("YouTrackService: verification activity response failed schema validation", {
+          url: requestUrl,
+          issues: parsed.error.issues,
+        });
+        throw new YouTrackServiceError("YouTrack returned an unexpected response shape.", {
+          cause: parsed.error,
+        });
+      }
+
+      const page = parsed.data
+        .filter((item) => item.field?.name === this.config.stateFieldName && item.target?.idReadable)
+        .map((item) => ({
+          ticketId: item.target!.idReadable!,
+          from: firstActivityValueName(item.removed),
+          to: firstActivityValueName(item.added),
+          timestamp: item.timestamp,
+        }))
+        .filter(
+          (
+            transition
+          ): transition is { ticketId: string; from: string; to: string; timestamp: number } =>
+            !!transition.from && !!transition.to && typeof transition.timestamp === "number"
+        );
+      all.push(...page);
+
+      if (parsed.data.length < ACTIVITIES_PAGE_SIZE) {
+        break;
+      }
+      skip += ACTIVITIES_PAGE_SIZE;
     }
 
-    const finalCounts = {
-      DEV: verified.filter((t) => t.verifiedEnvironments.includes("DEV")).length,
-      STAGE: verified.filter((t) => t.verifiedEnvironments.includes("STAGE")).length,
-      PROD: verified.filter((t) => t.verifiedEnvironments.includes("PROD")).length,
-    };
-    console.log(
-      `[YouTrack Verify] Final counts — DEV: ${finalCounts.DEV}, STAGE: ${finalCounts.STAGE}, PROD: ${finalCounts.PROD}`
-    );
-
-    return verified;
+    return all;
   }
 
   /**
-   * The configured State field's full added/removed change history for
-   * one issue, oldest and newest transitions both included (order doesn't
-   * matter to the caller — it only checks whether a specific from/to pair
-   * occurred at all). Failures here are logged and return an empty list
-   * rather than throwing, since one ticket's history being unreachable
-   * shouldn't blank out verification for every other ticket in the sync.
+   * A single issue's display details, by its exact id — the direct
+   * resource endpoint (/api/issues/{id}), not a search query. Returns
+   * null (logged) rather than throwing on any failure, since this is
+   * only used to decorate already-confirmed-verified tickets with
+   * summary/status/assignee for display — one lookup failing shouldn't
+   * drop that ticket out of the verified count entirely.
    */
-  private async fetchStateTransitions(
-    issueId: string
-  ): Promise<Array<{ from: string; to: string }>> {
-    const url = new URL(`${this.config.baseUrl}/api/issues/${issueId}/activities`);
-    url.searchParams.set("categories", "CustomFieldCategory");
-    url.searchParams.set("fields", ACTIVITY_FIELDS);
-    url.searchParams.set("$top", "100");
+  private async fetchIssueById(issueId: string): Promise<YouTrackTicket | null> {
+    const url = new URL(`${this.config.baseUrl}/api/issues/${issueId}`);
+    url.searchParams.set("fields", ISSUE_FIELDS);
 
     const requestUrl = url.toString();
 
@@ -404,43 +561,37 @@ export class YouTrackService {
         cache: "no-store",
       });
     } catch (cause) {
-      console.error("YouTrackService: network error fetching issue activities", {
+      console.error("YouTrackService: network error fetching issue by id", {
         url: requestUrl,
         issueId,
         cause,
       });
-      return [];
+      return null;
     }
 
     if (!response.ok) {
       const bodyText = await response.text().catch(() => "<failed to read response body>");
-      console.error("YouTrackService: failed to fetch issue activities", {
+      console.error("YouTrackService: failed to fetch issue by id", {
         url: requestUrl,
         issueId,
         status: response.status,
         body: bodyText,
       });
-      return [];
+      return null;
     }
 
     const json: unknown = await response.json();
-    const parsed = activityItemListSchema.safeParse(json);
+    const parsed = youTrackApiIssueSchema.safeParse(json);
     if (!parsed.success) {
-      console.error("YouTrackService: activities response failed schema validation", {
+      console.error("YouTrackService: issue-by-id response failed schema validation", {
         url: requestUrl,
         issueId,
         issues: parsed.error.issues,
       });
-      return [];
+      return null;
     }
 
-    return parsed.data
-      .filter((item) => item.field?.name === this.config.stateFieldName)
-      .map((item) => ({
-        from: firstActivityValueName(item.removed),
-        to: firstActivityValueName(item.added),
-      }))
-      .filter((transition) => transition.from && transition.to);
+    return mapApiIssueToTicket(parsed.data, this.config.stateFieldName);
   }
 
   /** Extracts a settled query's value, logging + recording a summary if it failed rather than throwing. */

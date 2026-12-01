@@ -56,7 +56,7 @@ export function VerifiedTicketsSection({ tickets, isLoading }: VerifiedTicketsSe
         <SectionHeader
           as="h3"
           title="Verified Tickets"
-          description="Has passed DEV, STAGE, and/or PROD verification"
+          description="Passed DEV, STAGE, and/or PROD verification today"
           icon={<ShieldCheck className="h-4.5 w-4.5" strokeWidth={2} />}
           iconClassName="bg-violet-50 text-violet-600"
           className="border-b-0 pb-0"

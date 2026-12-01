@@ -17,15 +17,18 @@ export interface YouTrackTicket {
 }
 
 /**
- * A YouTrackTicket that has, at some point in its history, made a
- * specific QA-verification state transition for one or more
- * environments (e.g. "In DEV" -> "Ready for Stage" counts as verified on
- * DEV) — see computeVerifiedTickets in services/youtrack.service.ts.
- * Unlike a check against the ticket's current status, this is based on
- * transition history, so a ticket can be verified on more than one
- * environment at once (e.g. it passed DEV verification earlier and has
- * since also passed STAGE verification) — hence an array here, not a
- * single value.
+ * A YouTrackTicket that made a specific QA-verification state transition
+ * TODAY, performed BY THE SIGNED-IN USER specifically (not just anyone on
+ * the project, and not based on the ticket's Assignee), for one or more
+ * environments (e.g. "Dev" -> "Ready for Stage" today, done by them,
+ * counts as verified on DEV today) — see getVerifiedTickets in
+ * services/youtrack.service.ts. This is a daily, per-person activity
+ * signal, not a lifetime or project-wide record: a ticket someone else
+ * verified today, or that this user verified on an earlier day, won't
+ * appear here. A ticket can still be verified on more than one
+ * environment at once — that only requires each transition to have
+ * happened today, by this same person, not necessarily the same moment
+ * — hence an array here, not a single value.
  */
 export interface VerifiedTicket extends YouTrackTicket {
   readonly verifiedEnvironments: readonly VerifiedEnvironment[];

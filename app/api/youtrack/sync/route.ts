@@ -19,6 +19,8 @@ import { YouTrackService, YouTrackServiceError, isDevFallbackConfigured } from "
  * production.
  */
 export async function POST() {
+  console.log("Route loaded from:", __filename);
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -56,6 +58,7 @@ export async function POST() {
       stateFieldName: credentials.stateField,
     });
     login = credentials.login;
+    console.log("YouTrack sync: using per-user credentials, login =", JSON.stringify(login));
   } else if (process.env.NODE_ENV !== "production" && isDevFallbackConfigured()) {
     // No per-user integration yet — fall back to the shared env-based
     // config for local development convenience only. This path never
@@ -63,7 +66,9 @@ export async function POST() {
     // whole-project behavior.
     service = new YouTrackService();
     login = undefined;
+    console.log("YouTrack sync: using DEV FALLBACK (env vars), login = undefined");
   } else {
+    console.log("YouTrack sync: no credentials and no dev fallback available — returning 400");
     return NextResponse.json(
       { error: "YouTrack is not connected. Connect it in Profile to start syncing." },
       { status: 400 }
@@ -72,6 +77,22 @@ export async function POST() {
 
   try {
     const result = await service.sync(login);
+
+    console.log("========== SYNC ROUTE ==========");
+    console.log("Route file:", __filename);
+    console.log("Login:", login);
+    console.log("verifiedTickets.length:", result.verifiedTickets.length);
+
+    console.log(
+      "First 10 verified tickets:",
+      result.verifiedTickets.slice(0, 10).map((t) => ({
+        id: t.id,
+        environments: t.verifiedEnvironments,
+      }))
+    );
+
+    console.log("================================");
+
     return NextResponse.json({ data: result });
   } catch (error) {
     if (error instanceof YouTrackServiceError) {

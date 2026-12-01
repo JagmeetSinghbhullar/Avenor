@@ -197,7 +197,7 @@ export default function DashboardClient({
         <SummaryCard
           label="DEV Verified"
           value={data ? verifiedCounts.dev : "—"}
-          description="Moved In DEV → Ready for Stage"
+          description="Moved Dev → Ready for Stage today"
           icon={<ShieldCheck className="h-4.5 w-4.5" strokeWidth={2} />}
           iconClassName="bg-sky-50 text-sky-600"
           isLoading={isLoading && !data}
@@ -205,7 +205,7 @@ export default function DashboardClient({
         <SummaryCard
           label="STAGE Verified"
           value={data ? verifiedCounts.stage : "—"}
-          description="Moved Stage → Ready for Prod"
+          description="Moved Stage → Ready For Prod today"
           icon={<ShieldCheck className="h-4.5 w-4.5" strokeWidth={2} />}
           iconClassName="bg-amber-50 text-amber-600"
           isLoading={isLoading && !data}
@@ -213,7 +213,7 @@ export default function DashboardClient({
         <SummaryCard
           label="PROD Verified"
           value={data ? verifiedCounts.prod : "—"}
-          description="Moved Prod → Verified"
+          description="Moved Prod → Verified today"
           icon={<ShieldCheck className="h-4.5 w-4.5" strokeWidth={2} />}
           iconClassName="bg-emerald-50 text-emerald-600"
           isLoading={isLoading && !data}
